@@ -1,9 +1,10 @@
-const {
-  default: makeWASocket,
-  DisconnectReason,
-  useMultiFileAuthState,
-  fetchLatestBaileysVersion
-} = require('@whiskeysockets/baileys');
+let _baileysModulePromise = null;
+function getBaileys() {
+  if (!_baileysModulePromise) {
+    _baileysModulePromise = import('@whiskeysockets/baileys');
+  }
+  return _baileysModulePromise;
+}
 const express = require('express');
 const cors = require('cors');
 const qrcodeTerminal = require('qrcode-terminal');
@@ -70,6 +71,7 @@ function createSimpleCacheStore(ttlMs, maxEntries) {
 // Armazena mensagens enviadas recentes para responder a Retry Receipts ("Aguardando mensagem")
 const sentMessagesStore = createSimpleCacheStore(2 * 60 * 60 * 1000, 500);
 const msgRetryCounterCache = createSimpleCacheStore(30 * 60 * 1000, 1000);
+const userDevicesCache = createSimpleCacheStore(10 * 60 * 1000, 1000);
 
 // Normaliza qualquer número para dígitos com DDI (Angola 244, Moçambique 258, Brasil 55, Portugal 351, EUA 1...)
 function normalizePhoneDigits(phone) {
@@ -413,31 +415,102 @@ async function backupSessionToCloud(force = false) {
   }, delayMs);
 }
 
+// Limpa pré-chaves antigas excessivas (mantém as mais recentes + não carregadas) para evitar lentidão no Redis
+function pruneBloatedPreKeys() {
+  try {
+    if (!fs.existsSync(AUTH_DIR)) return;
+    const credsPath = path.join(AUTH_DIR, 'creds.json');
+    if (!fs.existsSync(credsPath)) return;
+    const creds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+    const nextId = Number(creds && creds.nextPreKeyId) || 0;
+    const firstUnuploaded = Number(creds && creds.firstUnuploadedPreKeyId) || 0;
+    const minKeepId = Math.max(1, Math.min(firstUnuploaded || nextId, nextId - 200));
+
+    const preKeyFiles = fs.readdirSync(AUTH_DIR)
+      .filter(f => /^pre-key-\d+\.json$/.test(f))
+      .map(f => ({ name: f, id: parseInt(f.slice(8, -5), 10) }))
+      .sort((a, b) => a.id - b.id);
+
+    if (preKeyFiles.length <= 250) return;
+
+    let removed = 0;
+    const cutoff = Math.max(minKeepId, preKeyFiles[preKeyFiles.length - 200].id);
+    for (const item of preKeyFiles) {
+      if (item.id < cutoff) {
+        fs.unlinkSync(path.join(AUTH_DIR, item.name));
+        removed++;
+      }
+    }
+    if (removed > 0) {
+      console.log(`[Persistência Cloud] 🧹 Limpeza de pré-chaves antigas: ${removed} removidas (mantidas ${preKeyFiles.length - removed}).`);
+    }
+  } catch (err) {
+    console.warn('[Persistência Cloud] Aviso ao limpar pré-chaves antigas:', err.message);
+  }
+}
+
+async function clearCloudSessionAndCaches() {
+  if (_backupTimeout) {
+    clearTimeout(_backupTimeout);
+    _backupTimeout = null;
+  }
+  _lastSessionHash = '';
+  _lastBackupTime = 0;
+  sentMessagesStore.flushAll();
+  msgRetryCounterCache.flushAll();
+  userDevicesCache.flushAll();
+  if (fs.existsSync(AUTH_DIR)) {
+    fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+  }
+  if (REDIS_URL && REDIS_TOKEN) {
+    await fetch(`${REDIS_URL}/del/fabyshop_wa_session`, {
+      headers: { Authorization: `Bearer ${REDIS_TOKEN}` }
+    }).catch(() => {});
+  }
+}
+
 // Inicia a Conexão com o WhatsApp via Baileys
 async function startWhatsAppBot() {
   try {
     // Tenta restaurar sessão persistente da nuvem caso a pasta local esteja vazia
     await restoreSessionFromCloud();
+    pruneBloatedPreKeys();
 
+    const {
+      default: makeWASocket,
+      DisconnectReason,
+      useMultiFileAuthState,
+      fetchLatestBaileysVersion,
+      makeCacheableSignalKeyStore,
+      Browsers
+    } = await getBaileys();
+
+    const baileysLogger = pino({ level: process.env.WA_LOG_LEVEL || 'warn' });
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
-    const { version, isLatest } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1015901307], isLatest: true }));
+    const { version, isLatest } = await fetchLatestBaileysVersion().catch(() => ({ version: [2, 3000, 1060042243], isLatest: true }));
 
     console.log(`[WhatsApp Bot] Iniciando Baileys v${version.join('.')} (Última: ${isLatest})...`);
 
     sock = makeWASocket({
       version,
-      logger: pino({ level: 'silent' }),
+      logger: baileysLogger,
       printQRInTerminal: false,
-      auth: state,
-      browser: ['FABY SHOP Notifier', 'Chrome', '1.0.0'],
+      auth: {
+        creds: state.creds,
+        keys: makeCacheableSignalKeyStore(state.keys, baileysLogger)
+      },
+      browser: Browsers.ubuntu('Chrome'),
       syncFullHistory: false,
       shouldSyncHistoryMessage: () => false,
-      fireInitQueries: false,                // ULTRA-ECONOMIA: não faz download de listas de bloqueio, etiquetas e estados
-      generateHighQualityLinkPreview: false, // ULTRA-ECONOMIA: não gera thumbnails pesados para links
+      fireInitQueries: true,                 // Garante troca inicial de props/privacidade e tokens LID
+      generateHighQualityLinkPreview: false, // Economiza banda sem gerar thumbnails pesados
       markOnlineOnConnect: false,            // Não força presença online desnecessária
       emitOwnEvents: false,                  // Não reprocessa eventos das próprias mensagens
-      keepAliveIntervalMs: 60000,            // Pings a cada 60s (reduz tráfego de keepalive pela metade)
+      keepAliveIntervalMs: 30000,
       msgRetryCounterCache,
+      userDevicesCache,
+      enableAutoSessionRecreation: true,     // Recria automaticamente sessão Signal corrompida em retries
+      enableRecentMessageCache: true,        // Cache nativo de mensagens recentes para Retry Receipts
       retryRequestDelayMs: 350,
       maxMsgRetryCount: 5,
       getMessage: async (key) => {
@@ -447,6 +520,14 @@ async function startWhatsAppBot() {
       // Ignora grupos, transmissões e status para economizar banda e CPU:
       shouldIgnoreJid: (jid) => !jid || jid.endsWith('@g.us') || jid.endsWith('@broadcast') || jid.includes('status'),
       cachedGroupMetadata: () => Promise.resolve(undefined)
+    });
+
+    sock.ev.on('messages.update', (updates) => {
+      for (const u of updates || []) {
+        if (u && u.update && (u.update.status === 0 || u.update.messageStubType)) {
+          console.warn('[WhatsApp Bot] ⚠️ Atualização de mensagem:', JSON.stringify({ key: u.key, update: u.update }));
+        }
+      }
     });
 
     sock.ev.on('creds.update', async () => {
@@ -489,14 +570,7 @@ async function startWhatsAppBot() {
           setTimeout(startWhatsAppBot, delay);
         } else {
           console.log('[WhatsApp Bot] ❌ Sessão desconectada pelo usuário. Limpando credenciais antigas...');
-          if (fs.existsSync(AUTH_DIR)) {
-            fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-          }
-          if (REDIS_URL && REDIS_TOKEN) {
-            fetch(`${REDIS_URL}/del/fabyshop_wa_session`, {
-              headers: { Authorization: `Bearer ${REDIS_TOKEN}` }
-            }).catch(() => {});
-          }
+          await clearCloudSessionAndCaches();
           reconnectAttempts = 0;
           setTimeout(startWhatsAppBot, 3000);
         }
@@ -513,6 +587,8 @@ async function startWhatsAppBot() {
         console.log(`[WhatsApp Bot] 🚀 Pronto para enviar notificações automáticas!`);
         console.log('======================================================\n');
         backupSessionToCloud(true);
+        // Garante que lid-mapping-* e device-list-* gravados em process.nextTick sejam salvos no Redis
+        setTimeout(() => backupSessionToCloud(false), 4500);
       }
     });
 
@@ -531,6 +607,7 @@ app.get('/api/status', (req, res) => {
     status: connectionStatus,
     connected: connectionStatus === 'connected',
     phone: connectedPhone ? `+${connectedPhone}` : null,
+    engine: 'baileys-7.3.0',
     hasQr: Boolean(currentQrRaw),
     // Envia o Base64 pesado (~40KB) apenas quando explicitamente solicitado via ?qr=1
     qr: wantsQr ? currentQrDataUrl : null
@@ -549,12 +626,27 @@ app.get('/api/qr', (req, res) => {
 app.get('/api/ping', (req, res) => res.status(200).send('OK'));
 app.get('/health', (req, res) => res.status(200).send('OK'));
 
-// Envia texto garantindo pré-validação de sessão Signal, cache de retry (getMessage) e backup de session-*.json
+// Envia texto usando o fluxo nativo LID/USync do Baileys v7 com fallback de renovação Signal e backup no Redis
 async function sendTrackedText(jid, text) {
-  if (typeof sock.assertSessions === 'function') {
-    await sock.assertSessions([jid], false).catch(() => {});
+  let result;
+  try {
+    result = await sock.sendMessage(jid, { text });
+  } catch (err) {
+    console.warn(`[WhatsApp Bot] ⚠️ Erro ao enviar para ${jid} (${err.message}, code: ${err?.output?.statusCode || 'n/a'}), tentando limpar cache de dispositivos e renovar sessão...`, err?.data || '');
+    const decodedUser = jid.split('@')[0].split(':')[0];
+    if (decodedUser) {
+      userDevicesCache.del(decodedUser);
+    }
+    let targetForAssert = jid;
+    if (sock.signalRepository && sock.signalRepository.lidMapping && jid.endsWith('@s.whatsapp.net')) {
+      const mappedLid = await sock.signalRepository.lidMapping.getLIDForPN(jid).catch(() => null);
+      if (mappedLid) targetForAssert = mappedLid;
+    }
+    if (typeof sock.assertSessions === 'function' && targetForAssert.includes('@lid')) {
+      await sock.assertSessions([targetForAssert], true).catch(() => {});
+    }
+    result = await sock.sendMessage(jid, { text });
   }
-  const result = await sock.sendMessage(jid, { text });
   if (result && result.key && result.key.id && result.message) {
     sentMessagesStore.set(result.key.id, result.message);
   }
@@ -715,14 +807,7 @@ app.post('/api/disconnect', async (req, res) => {
     if (sock) {
       await sock.logout().catch(() => {});
     }
-    if (fs.existsSync(AUTH_DIR)) {
-      fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-    }
-    if (REDIS_URL && REDIS_TOKEN) {
-      fetch(`${REDIS_URL}/del/fabyshop_wa_session`, {
-        headers: { Authorization: `Bearer ${REDIS_TOKEN}` }
-      }).catch(() => {});
-    }
+    await clearCloudSessionAndCaches();
     connectionStatus = 'disconnected';
     connectedPhone = '';
     currentQrDataUrl = null;
