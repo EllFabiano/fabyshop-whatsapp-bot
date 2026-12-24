@@ -30,6 +30,47 @@ let currentQrDataUrl = null;
 let currentQrRaw = '';
 let reconnectAttempts = 0;
 
+// Cache em memória leve compatível com Baileys CacheStore (sem dependências extras)
+function createSimpleCacheStore(ttlMs, maxEntries) {
+  const map = new Map();
+  const limit = maxEntries || 500;
+  return {
+    get(key) {
+      if (!key) return undefined;
+      const entry = map.get(key);
+      if (!entry) return undefined;
+      if (ttlMs && entry.expiresAt && Date.now() > entry.expiresAt) {
+        map.delete(key);
+        return undefined;
+      }
+      return entry.value;
+    },
+    set(key, value) {
+      if (!key) return;
+      if (map.has(key)) map.delete(key);
+      map.set(key, {
+        value,
+        expiresAt: ttlMs ? Date.now() + ttlMs : 0
+      });
+      while (map.size > limit) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey === undefined) break;
+        map.delete(oldestKey);
+      }
+    },
+    del(key) {
+      map.delete(key);
+    },
+    flushAll() {
+      map.clear();
+    }
+  };
+}
+
+// Armazena mensagens enviadas recentes para responder a Retry Receipts ("Aguardando mensagem")
+const sentMessagesStore = createSimpleCacheStore(2 * 60 * 60 * 1000, 500);
+const msgRetryCounterCache = createSimpleCacheStore(30 * 60 * 1000, 1000);
+
 // Normaliza qualquer número para dígitos com DDI (Angola 244, Moçambique 258, Brasil 55, Portugal 351, EUA 1...)
 function normalizePhoneDigits(phone) {
   if (!phone) return null;
@@ -283,19 +324,72 @@ async function restoreSessionFromCloud() {
 }
 
 let _backupTimeout = null;
-let _lastCredsHash = '';
+let _lastSessionHash = '';
 let _lastBackupTime = 0;
-const BACKUP_MIN_INTERVAL_MS = 30 * 60 * 1000; // No máximo 1 backup a cada 30 min em updates normais
+const BACKUP_MIN_INTERVAL_MS = 20 * 1000; // Permite salvar novas chaves Signal (session-*.json) após envios sem excesso de banda
+
+function computeAuthSnapshotPayload() {
+  if (!fs.existsSync(AUTH_DIR)) return null;
+  const credsFile = path.join(AUTH_DIR, 'creds.json');
+  if (!fs.existsSync(credsFile)) return null;
+
+  const files = fs.readdirSync(AUTH_DIR).filter(f => f.endsWith('.json')).sort();
+  if (!files.length) return null;
+
+  const filesMap = {};
+  const hashDigest = crypto.createHash('md5');
+  for (const f of files) {
+    const content = fs.readFileSync(path.join(AUTH_DIR, f), 'utf8');
+    filesMap[f] = content;
+    // Ignora apenas contadores voláteis de pre-key se necessário, mas inclui todas as session-*, lid-mapping-* e creds.json
+    if (!f.startsWith('pre-key-')) {
+      hashDigest.update(f).update(':').update(content).update('\n');
+    }
+  }
+  return { files, filesMap, sessionHash: hashDigest.digest('hex') };
+}
+
+async function flushSessionToCloudNow(force = false) {
+  if (!REDIS_URL || !REDIS_TOKEN) return false;
+  try {
+    const snap = computeAuthSnapshotPayload();
+    if (!snap) return false;
+    if (!force && snap.sessionHash === _lastSessionHash) {
+      return false; // Nenhuma alteração em creds/sessions: 0 bytes gastos
+    }
+
+    const rawPayload = JSON.stringify(snap.filesMap);
+    const compressedPayload = zlib.gzipSync(Buffer.from(rawPayload, 'utf8')).toString('base64');
+    const origSize = Buffer.byteLength(rawPayload);
+    const compSize = Buffer.byteLength(compressedPayload);
+
+    const res = await fetch(`${REDIS_URL}/set/fabyshop_wa_session`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${REDIS_TOKEN}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify([compressedPayload])
+    });
+
+    if (res.ok) {
+      _lastSessionHash = snap.sessionHash;
+      _lastBackupTime = Date.now();
+      console.log(`[Persistência Cloud] ☁️ Sessão + chaves Signal salvas no Redis (${snap.files.length} arquivos, ${origSize}B -> ${compSize}B, hash: ${snap.sessionHash.slice(0, 8)})!`);
+      return true;
+    }
+    console.warn(`[Persistência Cloud] Aviso ao salvar no Redis (Status ${res.status})`);
+  } catch (err) {
+    console.warn('[Persistência Cloud] Falha ao salvar sessão no Redis:', err.message);
+  }
+  return false;
+}
 
 async function backupSessionToCloud(force = false) {
   if (!REDIS_URL || !REDIS_TOKEN) return;
-  if (!fs.existsSync(AUTH_DIR)) return;
-
-  const credsFile = path.join(AUTH_DIR, 'creds.json');
-  if (!fs.existsSync(credsFile)) return;
+  if (!fs.existsSync(path.join(AUTH_DIR, 'creds.json'))) return;
 
   const now = Date.now();
-  // Se não for forçado e o último backup foi há menos de 30 minutos, adia
   if (!force && (now - _lastBackupTime < BACKUP_MIN_INTERVAL_MS)) {
     if (!_backupTimeout) {
       const waitTime = BACKUP_MIN_INTERVAL_MS - (now - _lastBackupTime);
@@ -313,51 +407,9 @@ async function backupSessionToCloud(force = false) {
   }
 
   const delayMs = force ? 1000 : 5000;
-  _backupTimeout = setTimeout(async () => {
+  _backupTimeout = setTimeout(() => {
     _backupTimeout = null;
-    try {
-      if (!fs.existsSync(credsFile)) return;
-
-      // Monitora o hash exclusivamente do creds.json (evita reenvios inúteis de prekeys temporários)
-      const credsContent = fs.readFileSync(credsFile, 'utf8');
-      const credsHash = crypto.createHash('md5').update(credsContent).digest('hex');
-      if (!force && credsHash === _lastCredsHash) {
-        return; // As credenciais principais não mudaram! 0 bytes gastos
-      }
-
-      const files = fs.readdirSync(AUTH_DIR).filter(f => f.endsWith('.json'));
-      if (!files.length) return;
-
-      const filesMap = {};
-      for (const f of files) {
-        filesMap[f] = fs.readFileSync(path.join(AUTH_DIR, f), 'utf8');
-      }
-      const rawPayload = JSON.stringify(filesMap);
-
-      // Comprime com GZIP em Base64 (redução drástica de 92% a 96% no consumo de banda externa)
-      const compressedPayload = zlib.gzipSync(Buffer.from(rawPayload, 'utf8')).toString('base64');
-      const origSize = Buffer.byteLength(rawPayload);
-      const compSize = Buffer.byteLength(compressedPayload);
-
-      const res = await fetch(`${REDIS_URL}/set/fabyshop_wa_session`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${REDIS_TOKEN}`,
-          'Content-Type': 'application/json'
-        },
-        body: JSON.stringify([compressedPayload])
-      });
-
-      if (res.ok) {
-        _lastCredsHash = credsHash;
-        _lastBackupTime = Date.now();
-        console.log(`[Persistência Cloud] ☁️ Sessão comprimida e salva no Redis (${files.length} arquivos, ${origSize}B -> ${compSize}B, hash: ${credsHash.slice(0, 8)})!`);
-      } else {
-        console.warn(`[Persistência Cloud] Aviso ao salvar no Redis (Status ${res.status})`);
-      }
-    } catch (err) {
-      console.warn('[Persistência Cloud] Falha ao salvar sessão no Redis:', err.message);
-    }
+    flushSessionToCloudNow(force);
   }, delayMs);
 }
 
@@ -385,6 +437,13 @@ async function startWhatsAppBot() {
       markOnlineOnConnect: false,            // Não força presença online desnecessária
       emitOwnEvents: false,                  // Não reprocessa eventos das próprias mensagens
       keepAliveIntervalMs: 60000,            // Pings a cada 60s (reduz tráfego de keepalive pela metade)
+      msgRetryCounterCache,
+      retryRequestDelayMs: 350,
+      maxMsgRetryCount: 5,
+      getMessage: async (key) => {
+        if (!key || !key.id) return undefined;
+        return sentMessagesStore.get(key.id);
+      },
       // Ignora grupos, transmissões e status para economizar banda e CPU:
       shouldIgnoreJid: (jid) => !jid || jid.endsWith('@g.us') || jid.endsWith('@broadcast') || jid.includes('status'),
       cachedGroupMetadata: () => Promise.resolve(undefined)
@@ -490,6 +549,19 @@ app.get('/api/qr', (req, res) => {
 app.get('/api/ping', (req, res) => res.status(200).send('OK'));
 app.get('/health', (req, res) => res.status(200).send('OK'));
 
+// Envia texto garantindo pré-validação de sessão Signal, cache de retry (getMessage) e backup de session-*.json
+async function sendTrackedText(jid, text) {
+  if (typeof sock.assertSessions === 'function') {
+    await sock.assertSessions([jid], false).catch(() => {});
+  }
+  const result = await sock.sendMessage(jid, { text });
+  if (result && result.key && result.key.id && result.message) {
+    sentMessagesStore.set(result.key.id, result.message);
+  }
+  backupSessionToCloud(false);
+  return result;
+}
+
 // Envio de Mensagem Genérica
 app.post('/api/send', async (req, res) => {
   const { phone, message } = req.body;
@@ -508,7 +580,7 @@ app.post('/api/send', async (req, res) => {
   }
 
   try {
-    const result = await sock.sendMessage(jid, { text: message });
+    const result = await sendTrackedText(jid, message);
     console.log(`[WhatsApp Bot] ✉️ Mensagem enviada para ${jid}`);
     return res.json({ success: true, jid, messageId: result?.key?.id });
   } catch (error) {
@@ -537,7 +609,7 @@ app.post('/api/send-order', async (req, res) => {
   const messageText = buildClientMessage(type, orderData);
 
   try {
-    const result = await sock.sendMessage(jid, { text: messageText });
+    const result = await sendTrackedText(jid, messageText);
     console.log(`[WhatsApp Bot] 🚀 Notificação [${type}] enviada com sucesso para ${jid}`);
     return res.json({ success: true, jid, messageId: result?.key?.id });
   } catch (error) {
@@ -628,7 +700,7 @@ app.post('/api/notify-admin', async (req, res) => {
   }
 
   try {
-    const result = await sock.sendMessage(jid, { text: textToSend });
+    const result = await sendTrackedText(jid, textToSend);
     console.log(`[WhatsApp Bot] 👑 Notificação de Administrador enviada com sucesso para ${jid}`);
     return res.json({ success: true, jid, messageId: result?.key?.id });
   } catch (error) {
@@ -693,4 +765,12 @@ app.listen(PORT, '0.0.0.0', () => {
     } catch (e) {}
   }, 800);
 });
+
+async function handleShutdown(signal) {
+  console.log(`[WhatsApp Bot] Recebido ${signal}, a guardar chaves Signal no Redis antes de encerrar...`);
+  try { await flushSessionToCloudNow(false); } catch (e) {}
+  process.exit(0);
+}
+process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+process.on('SIGINT', () => handleShutdown('SIGINT'));
 
