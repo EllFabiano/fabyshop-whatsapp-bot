@@ -72,6 +72,17 @@ function createSimpleCacheStore(ttlMs, maxEntries) {
 const sentMessagesStore = createSimpleCacheStore(2 * 60 * 60 * 1000, 500);
 const msgRetryCounterCache = createSimpleCacheStore(30 * 60 * 1000, 1000);
 const userDevicesCache = createSimpleCacheStore(10 * 60 * 1000, 1000);
+const recentAdminNotifyDedup = createSimpleCacheStore(120 * 1000, 300);
+
+async function waitForBotConnection(maxWaitMs = 25000) {
+  if (connectionStatus === 'connected' && sock) return true;
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 500));
+    if (connectionStatus === 'connected' && sock) return true;
+  }
+  return connectionStatus === 'connected' && Boolean(sock);
+}
 
 // Normaliza qualquer número para dígitos com DDI (Angola 244, Moçambique 258, Brasil 55, Portugal 351, EUA 1...)
 function normalizePhoneDigits(phone) {
@@ -661,7 +672,7 @@ app.post('/api/send', async (req, res) => {
     return res.status(400).json({ error: 'Os campos "phone" e "message" são obrigatórios.' });
   }
 
-  if (connectionStatus !== 'connected' || !sock) {
+  if (!(await waitForBotConnection(25000))) {
     return res.status(503).json({ error: 'O WhatsApp Bot não está conectado no momento. Conecte pelo QR Code primeiro.' });
   }
 
@@ -688,7 +699,7 @@ app.post('/api/send-order', async (req, res) => {
     return res.status(400).json({ error: 'Os campos "type" e "phone" são obrigatórios.' });
   }
 
-  if (connectionStatus !== 'connected' || !sock) {
+  if (!(await waitForBotConnection(25000))) {
     return res.status(503).json({ error: 'O WhatsApp Bot não está conectado no momento.' });
   }
 
@@ -714,10 +725,10 @@ app.post('/api/send-order', async (req, res) => {
 const DEFAULT_ADMIN_PHONE = process.env.ADMIN_PHONE || '244940375951';
 
 app.post('/api/notify-admin', async (req, res) => {
-  const { title, details, message, type, orderData, adminPhone } = req.body || {};
+  const { title, details, message, type, orderData, adminPhone, eventId } = req.body || {};
   const targetPhone = adminPhone || DEFAULT_ADMIN_PHONE;
 
-  if (connectionStatus !== 'connected' || !sock) {
+  if (!(await waitForBotConnection(25000))) {
     return res.status(503).json({ error: 'O WhatsApp Bot não está conectado no momento.' });
   }
 
@@ -791,11 +802,20 @@ app.post('/api/notify-admin', async (req, res) => {
     return res.status(400).json({ error: 'Nenhum conteúdo fornecido para a notificação.' });
   }
 
+  const dedupKey = eventId
+    ? `ev:${jid}:${String(type || '')}:${String(eventId)}`
+    : `msg:${jid}:${crypto.createHash('md5').update(textToSend).digest('hex')}`;
+  if (recentAdminNotifyDedup.get(dedupKey)) {
+    return res.json({ success: true, jid, deduplicated: true });
+  }
+  recentAdminNotifyDedup.set(dedupKey, true);
+
   try {
     const result = await sendTrackedText(jid, textToSend);
     console.log(`[WhatsApp Bot] 👑 Notificação de Administrador enviada com sucesso para ${jid}`);
     return res.json({ success: true, jid, messageId: result?.key?.id });
   } catch (error) {
+    recentAdminNotifyDedup.del(dedupKey);
     console.error(`[WhatsApp Bot] ❌ Erro ao notificar administrador:`, error);
     return res.status(500).json({ error: 'Falha ao enviar para o administrador: ' + error.message });
   }
